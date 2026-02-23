@@ -1,0 +1,973 @@
+
+
+
+#include <Arduino.h>
+#include <WiFi.h>
+#include <esp_now.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+
+// ================== ВЫБОР РЕЖИМА ==================
+//#define IS_REMOTE
+//#define IS_BOARD
+
+
+// MAC адреса (уже твои)
+uint8_t boardMac[]  = {0x08,0x92,0x72,0x6B,0x38,0x94}; // плата у гироборда
+uint8_t remoteMac[] = {0x08,0x92,0x72,0x7A,0x16,0x90}; // пульт
+
+
+// ================== ОБЩИЕ СТРУКТУРЫ ==================
+#pragma pack(push,1)
+struct Feedback {
+    uint16_t start;
+    int16_t cmd1;
+    int16_t cmd2;
+    int16_t speedR;
+    int16_t speedL;
+    int16_t batV;
+    int16_t temp;
+    uint16_t led;
+};
+
+struct Control {
+    uint16_t st = 0xABCD;
+    int16_t str = 0;
+    int16_t spd = 0;
+    uint16_t cs = 0;
+};
+#pragma pack(pop)
+
+Feedback fb;
+Control ctrl;
+Control ctrl_rx;
+
+volatile bool newCtrl = false;
+volatile bool txReady = true;
+uint32_t lastRecv = 0;
+
+
+// ================== ESP-NOW CALLBACK (C3 версия!) ==================
+
+void OnDataSent(const uint8_t *mac_addr, esp_now_send_status_t status)
+{
+    txReady = (status == ESP_NOW_SEND_SUCCESS);
+}
+
+void OnDataRecv(const uint8_t *mac, const uint8_t *data, int len)
+{
+    if (len == sizeof(Feedback)) {
+        memcpy(&fb, data, sizeof(Feedback));
+        lastRecv = millis();
+    }
+
+    if (len == sizeof(Control)) {
+        memcpy(&ctrl_rx, data, sizeof(Control));
+        newCtrl = true;
+        lastRecv = millis();
+    }
+}
+
+// ================== INIT ESP-NOW ДЛЯ ESP32-C3 ==================
+void initEspNow(const uint8_t *peerMac) {
+
+    WiFi.mode(WIFI_STA);
+    WiFi.disconnect();   // важно для C3!
+
+    if (esp_now_init() != ESP_OK) {
+        Serial.println("ESP-NOW INIT FAIL");
+        return;
+    }
+
+    esp_now_register_send_cb(OnDataSent);
+    esp_now_register_recv_cb(OnDataRecv);
+
+    esp_now_peer_info_t peer = {};
+    memcpy(peer.peer_addr, peerMac, 6);
+    peer.encrypt = false;
+
+    esp_now_add_peer(&peer);
+}
+
+
+
+// ================================================================
+// ========================== REMOTE ===============================
+// ================================================================
+// ==========================================
+// ================= REMOTE =================
+// ==========================================
+#ifdef IS_REMOTE
+
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+
+#define POT_PIN 2     // ADC1_CH2 на C3
+#define SDA_PIN 5     // I2C SDA
+#define SCL_PIN 6     // I2C SCL
+
+extern Control ctrl;        // структура из глобальной области
+extern Feedback fb;
+extern void OnDataRecv(const uint8_t *mac, const uint8_t *data, int len);
+extern uint32_t lastRecv;
+
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
+uint32_t packetsCount = 0;  // счётчик пакетов
+
+int potCenter = 2048;    // центр курка (нуль)
+float smoothSpd = 0;     // плавная скорость
+
+void setup() {
+    Serial.begin(115200);
+    delay(100);
+
+    // --- I2C OLED ---
+    Wire.begin(SDA_PIN, SCL_PIN);
+    Wire.setClock(100000); // стандартная скорость
+    if(!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
+        Serial.println("OLED INIT FAIL");
+        while(true);
+    }
+    display.clearDisplay();
+    display.setTextColor(WHITE);
+    display.setTextSize(1);
+    display.setCursor(10,20);
+    display.print("CALIBRATING...");
+    display.display();
+
+    // --- Калибровка нуля курка ---
+    long sum = 0;
+    for(int i=0;i<50;i++){
+        sum += analogRead(POT_PIN);
+        delay(15);
+    }
+    potCenter = sum / 50;
+    Serial.printf("POT center=%d\n", potCenter);
+
+    // --- ESP-NOW ---
+    WiFi.mode(WIFI_STA);
+    WiFi.disconnect();
+
+    if (esp_now_init() != ESP_OK) {
+        Serial.println("ESP-NOW INIT FAIL");
+        while(true);
+    }
+
+    esp_now_register_recv_cb(OnDataRecv);
+
+    // --- Добавляем peer ---
+    esp_now_peer_info_t peer = {};
+    memcpy(peer.peer_addr, boardMac, 6);
+    peer.channel = 0;
+    peer.ifidx = WIFI_IF_STA;
+    peer.encrypt = false;
+
+    if (esp_now_add_peer(&peer) != ESP_OK) {
+        Serial.println("Peer add failed");
+    } else {
+        Serial.println("Peer added OK");
+    }
+}
+
+void loop() {
+    int raw = analogRead(POT_PIN);
+    int target = 0;
+
+    // --- Мертвая зона ±180 ---
+    if (abs(raw - potCenter) > 180) {
+        if (raw > potCenter) target = map(raw, potCenter, 4095, 0, 800);
+        else target = map(raw, 0, potCenter, -800, 0);
+    }
+
+    // --- Плавная скорость ---
+    smoothSpd = smoothSpd*0.95 + target*0.05;
+
+    ctrl.spd = (int16_t)smoothSpd;
+    ctrl.cs  = ctrl.st ^ ctrl.str ^ ctrl.spd;
+
+    // --- Отправка каждые 40 мс ---
+    static uint32_t ts = 0;
+    if (millis() - ts > 40) {
+        esp_err_t res = esp_now_send(boardMac, (uint8_t*)&ctrl, sizeof(ctrl));
+        if(res != ESP_OK) Serial.printf("Send ERR %d\n", res);
+        ts = millis();
+    }
+
+    // --- OLED ---
+    display.clearDisplay();
+
+    if (millis() - lastRecv > 1000) {
+        display.setTextSize(1);
+        display.setCursor(25, 25); display.print("WAITING BOARD");
+        display.setCursor(35, 45); display.printf("POT:%d", raw);
+    } else {
+        // Верх
+        display.setTextSize(1);
+        display.setCursor(0,0);
+        display.printf("V:%2.1fV", fb.batV/100.0);
+        display.setCursor(75,0);
+        display.printf("T:%dC", fb.temp/10);
+
+        // Второй ряд
+        display.setCursor(0,12);
+        display.printf("A:%2.1fA", abs(fb.cmd1)/100.0);
+        display.setCursor(75,12);
+        display.printf("P:%u", packetsCount % 1000);
+
+        // RPM по центру
+        display.setTextSize(2);
+        int avgRpm = (fb.speedL + fb.speedR)/2;
+        display.setCursor(20,28);
+        display.printf("%d RPM", abs(avgRpm));
+
+        // Шкала газа
+        display.drawRect(0, 54, 128, 10, WHITE);
+        int barWidth = map(ctrl.spd, -800, 800, 0, 124);
+        display.fillRect(2, 56, barWidth, 6, WHITE);
+    }
+
+    display.display();
+}
+
+#endif // IS_REMOTE
+
+
+
+// ================================================================
+// =========================== BOARD ===============================
+// ================================================================
+#ifdef IS_BOARD
+
+#define RX_PIN 20
+#define TX_PIN 21
+
+void setup() {
+    Serial.begin(115200);
+    Serial1.begin(115200, SERIAL_8N1, RX_PIN, TX_PIN);
+
+    initEspNow(remoteMac);
+}
+
+void loop() {
+
+    if(newCtrl){
+        ctrl = ctrl_rx;
+        newCtrl=false;
+    }
+
+    // ===== отправка в гироборд =====
+    static uint32_t uart_ts=0;
+    if(millis()-uart_ts>30){
+
+        if(millis()-lastRecv>300) ctrl.spd=0;
+
+        ctrl.cs = ctrl.st ^ ctrl.str ^ ctrl.spd;
+        Serial1.write((uint8_t*)&ctrl,sizeof(ctrl));
+
+        uart_ts=millis();
+    }
+
+    // ===== чтение ответа =====
+    static uint8_t buf[14];
+    static int idx=0;
+
+    while(Serial1.available()){
+        uint8_t c=Serial1.read();
+
+        if(idx==0 && c!=0xCD) continue;
+        if(idx==1 && c!=0xAB){ idx=0; continue; }
+
+        buf[idx++]=c;
+
+        if(idx>=14){
+            memcpy(&fb,buf,14);
+            esp_now_send(remoteMac,(uint8_t*)&fb,sizeof(fb));
+            idx=0;
+        }
+    }
+}
+#endif
+
+
+
+const int Y_CENTER = 1350;const int Y_MIN = 150;const int Y_MAX = 3550. это стик стокрости. 
+
+CENTER по прежнему должен калибруваться автоматически. дальше  
+
+код который отключает работу пульта 
+
+#include <Arduino.h>
+
+#include <Adafruit_SSD1306.h>
+
+
+
+// Припускаємо, що об'єкт display вже створений
+
+extern Adafruit_SSD1306 display; 
+
+#define PWR_PIN 10
+
+
+
+void handlePowerButton() {
+
+    static uint32_t pwrPressTime = 0;
+
+    bool btnPwr = digitalRead(PWR_PIN);
+
+
+
+    if (btnPwr) {
+
+        if (pwrPressTime == 0) pwrPressTime = millis();
+
+        
+
+        // Якщо тримаємо кнопку більше 800 мс
+
+        if (millis() - pwrPressTime > 800) { 
+
+            // Анімація вимкнення
+
+            display.clearDisplay();
+
+            display.setTextSize(2);
+
+            display.setCursor(45, 25);
+
+            display.print("OFF");
+
+            display.display();
+
+            
+
+            // Чекаємо відпускання, щоб не прокинутись миттєво
+
+            while(digitalRead(PWR_PIN)); 
+
+            delay(200);
+
+
+
+            // Вимикаємо периферію
+
+            display.ssd1306_command(SSD1306_DISPLAYOFF);
+
+            
+
+            // Налаштування сну (Light Sleep зберігає стан змінних)
+
+            esp_sleep_enable_gpio_wakeup();
+
+            gpio_wakeup_enable((gpio_num_t)PWR_PIN, GPIO_INTR_HIGH_LEVEL);
+
+            
+
+            esp_light_sleep_start();
+
+
+
+            // --- Пробудження ---
+
+            display.ssd1306_command(SSD1306_DISPLAYON);
+
+            pwrPressTime = 0;
+
+            delay(500); // Захист від брязкоту контактів
+
+        }
+
+    } else {
+
+        pwrPressTime = 0;
+
+    }
+
+}
+
+
+
+// У setup() обов'язково:
+
+
+
+ // Додай ці піни на початку (якщо індекси інші — підправ)
+#define HORN_RELAY 5   // Пін для сигналу (реле гудка)
+#define LIGHTS_RELAY 6 // Пін для фар (реле світла)
+
+static bool lightsOn = false;
+static bool cruiseActive = false;
+static int cruiseSpd = 0;
+
+void loop() {
+    handlePowerButton(); 
+
+    // --- 1. КЕРУВАННЯ РЕЖИМАМИ (@) ---
+    static bool lastAtState = false;
+    static uint32_t atTs = 0;
+    if (analogRead(A0) < 100 && !lastAtState && (millis() - atTs > 400)) {
+        currentMode++;
+        if (currentMode > 2) currentMode = 0;
+        atTs = millis();
+    }
+    lastAtState = (analogRead(A0) < 100);
+
+    // --- 2. ГУДОК (Кнопка B на A3) ---
+    // Працює поки тримаєш
+    bool btnB = (analogRead(A3) < 200);
+    digitalWrite(HORN_RELAY, btnB ? HIGH : LOW);
+
+    // --- 3. ФАРИ (Кнопка C на A3) ---
+    // Перемикач (On/Off)
+    static bool lastCState = false;
+    bool btnC = (analogRead(A3) > 900);
+    if (btnC && !lastCState) {
+        lightsOn = !lightsOn;
+        digitalWrite(LIGHTS_RELAY, lightsOn ? HIGH : LOW);
+    }
+    lastCState = btnC;
+
+    // --- 4. КРУЇЗ-КОНТРОЛЬ (Кнопка A на D8) ---
+    static bool lastAState = false;
+    bool btnA = digitalRead(8);
+    if (btnA && !lastAState) {
+        cruiseActive = !cruiseActive;
+        cruiseSpd = (int)smoothSpd; // Запам'ятовуємо поточну швидкість
+    }
+    lastAState = btnA;
+
+    // --- 5. ЛОГІКА РУХУ (ТРИГЕРИ + СТІК) ---
+    int rawTrig = analogRead(A4);
+    int potRaw = analogRead(2);
+    int target = 0;
+
+    bool trigForward = (rawTrig >= 4000);
+    bool trigReverse = (rawTrig <= 80);
+
+    if (cruiseActive && !trigForward && !trigReverse) {
+        // Якщо круїз активний і тригери відпущені — тримаємо швидкість
+        target = cruiseSpd;
+    } else {
+        // Звичайне керування (скидає круїз при натисканні тригерів)
+        if (trigForward) {
+            cruiseActive = false; // Вимикаємо круїз при ручному газі
+            if (potRaw > 2200) target = map(potRaw, 2200, 4095, 0, 800);
+        } else if (trigReverse) {
+            cruiseActive = false;
+            if (potRaw < 1900) target = map(potRaw, 0, 1900, -800, 0);
+        } else {
+            target = 0;
+        }
+    }
+
+    // Обмеження режиму
+    if (currentMode == 0)      target = constrain(target, -250, 250);
+    else if (currentMode == 1) target = constrain(target, -550, 550);
+    
+    smoothSpd = smoothSpd * 0.9 + target * 0.1;
+    ctrl.spd = (int16_t)smoothSpd;
+    ctrl.cs  = ctrl.st ^ ctrl.str ^ ctrl.spd;
+
+    // --- 6. ВІДПРАВКА ---
+    static uint32_t sendTs = 0;
+    if (millis() - sendTs > 40) {
+        esp_now_send(broadcastMac, (uint8_t*)&ctrl, sizeof(ctrl));
+        sendTs = millis();
+    }
+
+    // --- 7. ДИСПЛЕЙ ---
+    display.clearDisplay();
+    if (millis() - lastRecv > 1000) {
+        display.setCursor(30, 25); display.print("CONNECTING...");
+    } else {
+        display.setTextSize(1);
+        display.setCursor(0, 0); display.printf("%2.1fV", fb.batV / 100.0);
+        display.setCursor(50, 0); if(cruiseActive) display.print("CRUISE");
+        display.setCursor(105, 0); display.printf("%dC", fb.temp / 10);
+
+        float kmh = ((abs(fb.speedL) + abs(fb.speedR)) / 2.0) * 0.048;
+        display.setTextSize(3); display.setCursor(25, 15); display.printf("%2.0f", kmh);
+
+        display.setTextSize(1);
+        display.setCursor(0, 42); display.print(currentMode == 0 ? "ECO" : (currentMode == 1 ? "NORM" : "SPORT"));
+        display.setCursor(45, 42); display.print(lightsOn ? "LIGHT ON" : "");
+        display.setCursor(95, 42); display.print(target > 0 ? "FWD" : (target < 0 ? "REV" : "STOP"));
+
+        display.drawRect(0, 53, 128, 4, WHITE);
+        display.fillRect(2, 54, map(abs((int)smoothSpd), 0, 800, 0, 124), 2, WHITE);
+        display.drawRect(0, 60, 128, 4, WHITE);
+        display.fillRect(2, 61, map(fb.batV, 3300, 4200, 0, 124), 2, WHITE);
+    }
+    display.display();
+}
+
+void loop() {
+    handlePowerButton(); // Функція сну
+
+    // 1. РЕЖИМИ ШВИДКОСТІ (Кнопка @)
+    static bool lastAtState = false;
+    static uint32_t atTs = 0;
+    bool currentAtState = (analogRead(A0) < 100); 
+    if (currentAtState && !lastAtState && (millis() - atTs > 400)) {
+        currentMode++;
+        if (currentMode > 2) currentMode = 0;
+        atTs = millis();
+    }
+    lastAtState = currentAtState;
+
+    // 2. ЛОГІКА КЕРУВАННЯ (ТРИГЕРИ ЯК ЗАПОБІЖНИКИ)
+    int rawTrig = analogRead(A4);  // Пін тригерів
+    int potRaw = analogRead(2);    // Твій стік (ADC)
+    int target = 0;
+
+    bool trigForward = (rawTrig >= 4000); // Затиснутий верхній тригер
+    bool trigReverse = (rawTrig <= 80);   // Затиснутий нижній тригер
+
+    // Центр стика (приблизно 2048)
+    int stickDeadband = 150;
+    int stickCenter = 2048; 
+
+    if (trigForward) {
+        // Комбінація: Тригер 1 + Стік Вперед
+        if (potRaw > (stickCenter + stickDeadband)) {
+            target = map(potRaw, stickCenter + stickDeadband, 4095, 0, 800);
+        }
+    } 
+    else if (trigReverse) {
+        // Комбінація: Тригер 2 + Стік Назад
+        if (potRaw < (stickCenter - stickDeadband)) {
+            target = map(potRaw, 0, stickCenter - stickDeadband, -800, 0);
+        }
+    }
+
+    // Обмеження потужності по режимах (ECO/NORM/SPORT)
+    if (currentMode == 0)      target = constrain(target, -250, 250); // 15 км/год умовно
+    else if (currentMode == 1) target = constrain(target, -550, 550);
+    
+    // Плавність розгону/гальмування
+    smoothSpd = smoothSpd * 0.9 + target * 0.1;
+    ctrl.spd = (int16_t)smoothSpd;
+    ctrl.cs  = ctrl.st ^ ctrl.str ^ ctrl.spd;
+
+    // 3. ВІДПРАВКА ДАНИХ (ESP-NOW)
+    static uint32_t sendTs = 0;
+    if (millis() - sendTs > 40) {
+        esp_now_send(broadcastMac, (uint8_t*)&ctrl, sizeof(ctrl));
+        sendTs = millis();
+    }
+
+    // 4. ДИСПЛЕЙ (ФІДБЕК З ПЛАТИ)
+    display.clearDisplay();
+    if (millis() - lastRecv > 1000) {
+        display.setCursor(30, 25); display.print("CONNECTING...");
+    } else {
+        // Верхня панель (Вольти, Температура)
+        display.setTextSize(1);
+        display.setCursor(0, 0); display.printf("%2.1fV", fb.batV / 100.0);
+        display.setCursor(105, 0); display.printf("%dC", fb.temp / 10);
+
+        // Велика швидкість
+        float kmh = ((abs(fb.speedL) + abs(fb.speedR)) / 2.0) * 0.048;
+        display.setTextSize(3);
+        display.setCursor(25, 15); display.printf("%2.0f", kmh);
+
+        // Статус режиму та напрямку
+        display.setTextSize(1);
+        String mLabel = (currentMode == 0) ? "ECO" : (currentMode == 1 ? "NORM" : "SPORT");
+        display.setCursor(0, 42); display.print("MOD:"); display.print(mLabel);
+        display.setCursor(80, 42); 
+        display.print(target > 0 ? ">>> FWD" : (target < 0 ? "<<< REV" : "LOCKED"));
+
+        // Візуальні шкали (Газ та Батарея)
+        display.drawRect(0, 53, 128, 4, WHITE);
+        display.fillRect(2, 54, map(abs((int)smoothSpd), 0, 800, 0, 124), 2, WHITE);
+        
+        display.drawRect(0, 60, 128, 4, WHITE);
+        int bBar = map(fb.batV, 3300, 4200, 0, 124);
+        display.fillRect(2, 61, constrain(bBar, 0, 124), 2, WHITE);
+    }
+    display.display();
+}
+
+
+
+// void loop() {
+//     int raw = analogRead(POT_PIN);
+//     int target = 0;
+    
+//     if (abs(raw - potCenter) > 180) {
+//         if (raw > potCenter) target = map(raw, potCenter, 4095, 0, 800);
+//         else target = map(raw, 0, potCenter, -800, 0);
+//     }
+
+//     // Логіка режимів
+//     String modeName = "ECO";
+//     int absTgt = abs(target);
+//     if (absTgt > 550) modeName = "SPORT";
+//     else if (absTgt > 200) modeName = "NORM";
+//     else if (absTgt > 0) modeName = "ECO";
+//     else modeName = "IDLE";
+
+//     smoothSpd = smoothSpd * 0.95 + target * 0.05;
+//     ctrl.spd = (int16_t)smoothSpd;
+//     ctrl.cs  = ctrl.st ^ ctrl.str ^ ctrl.spd;
+
+//     static uint32_t ts = 0;
+//     if (millis() - ts > 40) {
+//         esp_now_send(boardMac, (uint8_t*)&ctrl, sizeof(ctrl));
+//         ts = millis();
+//     }
+
+//     display.clearDisplay();
+
+//     if (millis() - lastRecv > 1000) {
+//         display.setTextSize(1);
+//         display.setCursor(30, 25); display.print("CONNECTING...");
+//     } else {
+//         // --- 1. ВЕРХ (Текстові дані) ---
+//         display.setTextSize(1);
+//         display.setCursor(0, 0);
+//         display.printf("%2.1fV", fb.batV / 100.0); // Вольтаж зверху зліва
+        
+//         display.setCursor(105, 0);
+//         display.printf("%dC", fb.temp / 10); // Температура зверху справа
+
+//         // --- 2. ЦЕНТР (Велика швидкість) ---
+//         float kmh = ((abs(fb.speedL) + abs(fb.speedR)) / 2.0) * 0.048;
+//         display.setTextSize(3);
+//         display.setCursor(20, 15);
+//         display.printf("%2.0f", kmh);
+        
+//         display.setTextSize(1);
+//         display.setCursor(65, 27);
+//         display.print("Km/H");
+
+//         // --- 3. РЕЖИМИ ТА НАПРЯМОК ---
+//         display.setCursor(0, 42);
+//         display.print("MOD:"); display.print(modeName);
+//         display.setCursor(90, 42);
+//         display.print(target >= 0 ? "FWD" : "REV");
+
+//         // --- 4. ПОВЗУНОК ГАЗУ (Нижче режимів) ---
+//         display.drawRect(0, 52, 128, 5, WHITE);
+//         int gasWidth = map(abs((int)smoothSpd), 0, 800, 0, 124);
+//         gasWidth = constrain(gasWidth, 0, 124);
+//         display.fillRect(2, 54, gasWidth, 1, WHITE);
+
+//         // --- 5. ПОВЗУНОК БАТАРЕЇ (Самий низ екрана) ---
+//         display.drawRect(0, 59, 128, 5, WHITE);
+//         int batBar = map(fb.batV, 3300, 4200, 0, 124);
+//         batBar = constrain(batBar, 0, 124);
+//         display.fillRect(2, 61, batBar, 1, WHITE);
+//     }
+
+//     display.display();
+// // }
+// void loop() {
+//     // --- 1. ЛОГІКА РЕЖИМІВ (БЕЗ СПАМУ В SERIAL) ---
+//     static uint32_t btnTs = 0;
+//     static int currentMode = 1; // 0-ECO, 1-NORM, 2-SPORT
+
+//     // Перемикаємо режим ТІЛЬКИ якщо зафіксовано чіткий перехід
+//     // Використовуємо GPIO 10 (Power) як кнопку перемикання
+//     if (millis() - btnTs > 500) { 
+//         if (digitalRead(10) == LOW) { 
+//             currentMode++;
+//             if (currentMode > 2) currentMode = 0;
+//             Serial.printf(">>> MODE CHANGED: %d\n", currentMode);
+//             btnTs = millis(); 
+//         }
+//     }
+
+//     // --- 2. ГАЗ (Твої межі: 150 - 1350 - 3550) ---
+//     int raw = analogRead(POT_PIN);
+//     int target = 0;
+    
+//     // Мертва зона 200 одиниць від автокаліброваного центру
+//     if (abs(raw - potCenter) > 200) {
+//         if (raw > potCenter) {
+//             // Вперед до 3550
+//             target = map(raw, potCenter, 3550, 0, 800);
+//         } else {
+//             // Назад до 150
+//             target = map(raw, 150, potCenter, -800, 0);
+//         }
+//     }
+//     target = constrain(target, -800, 800);
+
+//     // --- 3. ОБМЕЖЕННЯ ПОТУЖНОСТІ ЗГІДНО РЕЖИМУ ---
+//     if (currentMode == 0)      target = constrain(target, -250, 250); // ECO (30%)
+//     else if (currentMode == 1) target = constrain(target, -550, 550); // NORM (70%)
+//     // SPORT (2) - залишаємо як є (до 800)
+
+//     // Текст для дисплея
+//     String modeLabel = (currentMode == 0) ? "ECO" : (currentMode == 1 ? "NORM" : "SPORT");
+
+//     // Плавність
+//     smoothSpd = smoothSpd * 0.95 + target * 0.05;
+//     ctrl.spd = (int16_t)smoothSpd;
+//     ctrl.cs  = ctrl.st ^ ctrl.str ^ ctrl.spd;
+
+//     // --- 4. ВІДПРАВКА ---
+//     static uint32_t sendTs = 0;
+//     if (millis() - sendTs > 40) {
+//         esp_now_send(broadcastMac, (uint8_t*)&ctrl, sizeof(ctrl));
+//         sendTs = millis();
+//     }
+
+//     // --- 5. ДИСПЛЕЙ (Твоя верстка, без змін) ---
+//     display.clearDisplay();
+//     if (millis() - lastRecv > 1000) {
+//         display.setTextSize(1);
+//         display.setCursor(30, 25); display.print("CONNECTING...");
+//     } else {
+//         // Верхній рядок
+//         display.setTextSize(1);
+//         display.setCursor(0, 0);
+//         display.printf("%2.1fV", fb.batV / 100.0);
+//         display.setCursor(105, 0);
+//         display.printf("%dC", fb.temp / 10);
+
+//         // Центр (Швидкість)
+//         float kmh = ((abs(fb.speedL) + abs(fb.speedR)) / 2.0) * 0.048;
+//         display.setTextSize(3);
+//         display.setCursor(20, 15);
+//         display.printf("%2.0f", kmh);
+//         display.setTextSize(1);
+//         display.setCursor(65, 27);
+//         display.print("Km/H");
+
+//         // Режим та Напрямок
+//         display.setCursor(0, 42);
+//         display.print("MOD:"); display.print(modeLabel);
+//         display.setCursor(90, 42);
+//         display.print(target >= 0 ? "FWD" : "REV");
+
+//         // Шкала газу
+//         display.drawRect(0, 52, 128, 5, WHITE);
+//         int gasWidth = map(abs((int)smoothSpd), 0, 800, 0, 124);
+//         display.fillRect(2, 54, constrain(gasWidth, 0, 124), 1, WHITE);
+
+//         // Шкала батареї
+//         display.drawRect(0, 59, 128, 5, WHITE);
+//         int batBar = map(fb.batV, 3300, 4200, 0, 124);
+//         display.fillRect(2, 61, constrain(batBar, 0, 124), 1, WHITE);
+//     }
+//     display.display();
+// }
+
+
+
+
+
+// pinMode(PWR_PIN, INPUT_PULLDOWN);
+
+
+
+// У loop() просто викликай:
+
+// handlePowerButton();
+
+Ваше повідомлення
+ты долбойоб? 0 @. в консоль @ = значение из пина
+
+10 digital pin. 1 или 0 консоль повер = значение из пина
+
+а это 8 пин цыфровой. в консоль А = и значение пина
+
+3 это а и б кнопка 0 или 1 . В консоле тоже AB = значение. 4 тригер 1 и 2. Tr 1-2 = значение
+
+
+тригеры = 4 пин
+собака = 0
+
+
+@  = 0 или около 0 нажато 
+power = 1 при нажатии работает 
+а =1 работает .
+ b с  = аналоговый синнал.с високий б низкий 
+ тригеры = аналоговый сингал = 1 высоки 2 низкий 
+
+
+
+
+GPIO 2 (POT_PIN): Вперед / Назад (Твій основний газ).
+
+GPIO 3: Друга пара стіків або аналогових кнопок (B та C).
+
+GPIO 0: Третя аналогова пара (якщо є).
+
+GPIO 1: Кнопка A (цифрова).
+
+GPIO 4: Кнопка @ (цифрова).
+
+GPIO 10: Кнопка Power (цифрова).
+
+GPIO 5, 6: Зайняті під I2C (Дисплей).
+
+
+
+
+#include <Arduino.h>
+#include <WiFi.h>
+#include <esp_now.h>
+#include <esp_wifi.h>
+
+// ------------------- ПИНЫ -------------------
+#define STICK_PIN 2
+#define BTN_L 7
+#define BTN_R 8
+
+// MAC гироборда
+uint8_t boardMac[] = {0x08,0x92,0x72,0x6B,0x38,0x94};
+
+// ------------------- НАСТРОЙКИ -------------------
+#define WIFI_CHANNEL 1
+#define SEND_PERIOD 20        // 50 Гц
+#define CALIB_SAMPLES 50
+#define DEADZONE 60
+#define SLEW_RATE 25
+
+// ------------------- ПАКЕТ -------------------
+#pragma pack(push,1)
+struct Control {
+  uint16_t st;
+  int16_t  str;
+  int16_t  spd;
+  uint16_t cs;
+};
+
+struct Feedback {
+  uint16_t start;
+  int16_t c1,c2,sR,sL,v,t;
+  uint16_t l;
+};
+#pragma pack(pop)
+
+Control ctrl;
+Feedback fb;
+
+// ------------------- ФИЛЬТР -------------------
+float filtered = 0;
+float slew = 0;
+int stickCenter = 0;
+
+// ------------------- CALLBACK ESP-NOW -------------------
+void onSent(const uint8_t *mac_addr, esp_now_send_status_t status) {
+  // можно логировать статус
+}
+
+void OnDataRecv(const uint8_t *mac, const uint8_t *data, int len) {
+  if(len == sizeof(Feedback)){
+    memcpy(&fb, data, sizeof(Feedback));
+    Serial.print("FB: ");
+    Serial.print(fb.start, HEX); Serial.print(" ");
+    Serial.print(fb.c1); Serial.print(" ");
+    Serial.print(fb.c2); Serial.print(" ");
+    Serial.print(fb.sR); Serial.print(" ");
+    Serial.print(fb.sL); Serial.print(" ");
+    Serial.print(fb.v); Serial.print(" ");
+    Serial.print(fb.t); Serial.print(" ");
+    Serial.println(fb.l);
+  }
+}
+
+// ------------------- ЧТЕНИЕ СТИКА -------------------
+int readStick() {
+  int raw = analogRead(STICK_PIN);
+  int val = raw - stickCenter;
+
+  if(abs(val) < DEADZONE) val = 0;
+  else if(val > 0) val -= DEADZONE;
+  else val += DEADZONE;
+
+  val = constrain(val, -1600, 1600);
+  val = map(val, -1600, 1600, -700, 700);
+
+  // EMA фильтр
+  filtered = filtered * 0.85f + val * 0.15f;
+
+  // Slew-rate limiter
+  float delta = filtered - slew;
+  delta = constrain(delta, -SLEW_RATE, SLEW_RATE);
+  slew += delta;
+
+  return (int)slew;
+}
+
+// ------------------- SETUP -------------------
+void setup() {
+  Serial.begin(115200);
+  pinMode(BTN_L, INPUT_PULLUP);
+  pinMode(BTN_R, INPUT_PULLUP);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
+  esp_wifi_set_channel(WIFI_CHANNEL, WIFI_SECOND_CHAN_NONE);
+
+  if(esp_now_init() != ESP_OK){
+    Serial.println("ESP-NOW FAIL");
+    while(true);
+  }
+
+  esp_now_register_send_cb(onSent);
+  esp_now_register_recv_cb(OnDataRecv);
+
+  esp_now_peer_info_t peer{};
+  memcpy(peer.peer_addr, boardMac, 6);
+  peer.channel = WIFI_CHANNEL;
+  peer.encrypt = false;
+  esp_now_add_peer(&peer);
+
+  analogReadResolution(12);
+  analogSetAttenuation(ADC_11db);
+
+  // ---- Автокалибровка нуля стика ----
+  Serial.println("Calibrating stick...");
+  int sum = 0;
+  for(int i=0; i<CALIB_SAMPLES; i++){
+    sum += analogRead(STICK_PIN);
+    delay(5);
+  }
+  stickCenter = sum / CALIB_SAMPLES;
+  filtered = 0;
+  slew = 0;
+  Serial.print("Stick center = ");
+  Serial.println(stickCenter);
+  Serial.println("Ready");
+
+  // ---- Отправка нулевого пакета гироборду ----
+  ctrl.st = 0xABCD;
+  ctrl.spd = 0;
+  ctrl.str = 0;
+  ctrl.cs = ctrl.st ^ ctrl.str ^ ctrl.spd;
+
+  for(int i=0; i<20; i++){
+    esp_now_send(boardMac, (uint8_t*)&ctrl, sizeof(ctrl));
+    delay(20);
+  }
+}
+
+// ------------------- LOOP -------------------
+void loop() {
+
+  ctrl.st = 0xABCD;
+  ctrl.spd = readStick();
+
+  int str = 0;
+  if(!digitalRead(BTN_L)) str = -300;
+  if(!digitalRead(BTN_R)) str = 300;
+  ctrl.str = str;
+
+  ctrl.cs = ctrl.st ^ ctrl.str ^ ctrl.spd;
+
+  static uint32_t ts = 0;
+  if(millis() - ts >= SEND_PERIOD){
+    esp_now_send(boardMac, (uint8_t*)&ctrl, sizeof(ctrl));
+    ts = millis();
+  }
+
+  delay(1);
+}
